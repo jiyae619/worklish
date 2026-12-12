@@ -63,7 +63,7 @@ button#analyze-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 }
 .status.error { border-left-color: #9a2b27; color: #9a2b27; }
 
-#summary { font-size: 14px; line-height: 1.55; }
+
 
 .card { padding: 12px 0; border-bottom: 1px solid rgba(20, 20, 20, 0.12); }
 .card:last-child { border-bottom: none; }
@@ -88,8 +88,6 @@ button#analyze-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 }
 .ts:hover { background: var(--ink); color: var(--bg); }
 
-#questions { margin: 0; padding-left: 18px; }
-#questions li { font-size: 13px; margin: 6px 0; }
 
 footer { margin-top: 24px; padding-top: 12px; border-top: 1px solid rgba(20,20,20,0.15); }
 .settings summary { font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); font-weight: 700; cursor: pointer; }
@@ -127,7 +125,7 @@ nav.tabs .tab.active { color: var(--ink); border-bottom-color: var(--green); }
 
 /* ───────── flashcards view ───────── */
 .fc-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
-#fc-count { font: 800 11px/1 system-ui; letter-spacing: 0.08em; text-transform: uppercase; color: var(--green); }
+#fc-count, #notes-count { font: 800 11px/1 system-ui; letter-spacing: 0.08em; text-transform: uppercase; color: var(--green); }
 .fc-actions { display: flex; gap: 6px; }
 .fc-actions button {
   background: transparent; border: 1px solid rgba(20,20,20,0.3); color: var(--ink); cursor: pointer;
@@ -189,3 +187,32 @@ nav.tabs .tab.active { color: var(--ink); border-bottom-color: var(--green); }
 .wp-help li { margin: 7px 0; line-height: 1.5; }
 .wp-help b { color: var(--ink); }
 #wp-back { display: block; margin: 16px auto 0; }
+
+/* ───────── savable points (summary sentences, questions) ───────── */
+ul.points { list-style: none; padding: 0; margin: 0; }
+ul.points .point {
+  display: flex; gap: 10px; align-items: flex-start;
+  padding: 8px 0; border-bottom: 1px solid rgba(20, 20, 20, 0.12);
+}
+ul.points .point:last-child { border-bottom: none; }
+ul.points .point-text { flex: 1; font-size: 14px; line-height: 1.5; }
+ul.points .save-btn { margin-top: 0; flex-shrink: 0; }
+
+/* ───────── notes view ───────── */
+.note-group { margin-bottom: 20px; }
+.note-video {
+  display: block; font: 800 12px/1.3 system-ui, sans-serif; color: var(--green);
+  text-decoration: none; border-bottom: 2px solid var(--ink); padding-bottom: 6px; margin-bottom: 4px;
+}
+.note-video:hover { text-decoration: underline; }
+.note { position: relative; padding: 10px 26px 10px 0; border-bottom: 1px solid rgba(20, 20, 20, 0.12); }
+.note:last-child { border-bottom: none; }
+.note-kind { font: 800 9.5px/1 system-ui, sans-serif; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); margin-bottom: 4px; }
+.note-title { font-weight: 800; font-size: 13.5px; margin-bottom: 2px; }
+.note-text { font-size: 13.5px; }
+.note .quote { margin-top: 6px; font-style: italic; opacity: 0.6; font-size: 12.5px; border-left: 3px solid var(--green); padding-left: 8px; }
+.note-del {
+  position: absolute; top: 8px; right: 0; background: transparent; border: none;
+  color: var(--muted); cursor: pointer; font-size: 13px; padding: 2px 4px;
+}
+.note-del:hover { color: #9a2b27; }

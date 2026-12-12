@@ -23,6 +23,15 @@ It's just a UI — all the analysis (and your API keys) stay in the backend.
 - Open the **Flashcards** tab to study: tap a card to flip it (phrase → meaning + example + usage tip), then **Got it** / **Again** (Again requeues the card later in the session). **▶ Play moment** opens the source video at that timestamp.
 - **CSV** exports an Anki/Quizlet-importable file; **JSON** is a full backup. The deck lives per browser profile (`chrome.storage.local`), so exporting is also your backup.
 
+## Notes
+
+- Each summary sentence, insight and reflection question has its own **★ Save** button. Saved points go to the **Notes** tab, grouped by video, and persist across sessions like flashcards.
+- **Copy** puts all notes on the clipboard as Markdown; **MD** downloads them as a `.md` file; **✕** deletes one note.
+
+## Results stay put
+
+- The last analysis of each video (up to 30 videos) is kept in `chrome.storage.local`. Close the panel, reopen it on the same video, and the summary, insights and expressions show again without a new AI call. Click **Re-analyze** to refresh.
+
 ## iPhone wallpapers
 
 Turn your saved expressions into lock-screen wallpapers you glance at all day:

@@ -1,10 +1,15 @@
 const DEFAULT_BACKEND = "http://localhost:5001";
 const DECK_KEY = "flashcards";
 const WP_EXPORTED_KEY = "wallpaper_exported";
+const NOTES_KEY = "notes";
+const CACHE_KEY = "analysis_cache"; // last analysis per video, so reopening the panel restores it
+const CACHE_MAX = 30;
 
 const el = (id) => document.getElementById(id);
 let currentVideoId = null;
 let currentVideo = null; // {id, title, url, ...} from the most recent analysis
+let shownVideoId = null; // video whose results are on screen
+let analyzing = false;
 
 /* ───────────────────────── deck storage (persists across sessions) ───────────────────────── */
 async function getDeck() {
@@ -39,6 +44,51 @@ async function removeCard(id) {
   return deck;
 }
 
+/* ───────────────────────── notes storage (summary / insight / question points) ───────────────────────── */
+async function getNotes() {
+  const data = await chrome.storage.local.get(NOTES_KEY);
+  return Array.isArray(data[NOTES_KEY]) ? data[NOTES_KEY] : [];
+}
+async function setNotes(notes) {
+  await chrome.storage.local.set({ [NOTES_KEY]: notes });
+}
+function noteId(videoId, kind, text) {
+  return `${videoId || "?"}::${kind}::${String(text || "").trim().toLowerCase()}`;
+}
+async function addNote(note) {
+  const notes = await getNotes();
+  const id = noteId(note.video_id, note.kind, note.title || note.text);
+  if (notes.some((n) => n.id === id)) return false;
+  notes.push({ id, ...note, added_at: new Date().toISOString() });
+  await setNotes(notes);
+  return true;
+}
+async function removeNote(id) {
+  const notes = (await getNotes()).filter((n) => n.id !== id);
+  await setNotes(notes);
+  return notes;
+}
+
+/* ───────────────────────── analysis cache (survives closing the panel) ───────────────────────── */
+async function getCache() {
+  const data = await chrome.storage.local.get(CACHE_KEY);
+  return data[CACHE_KEY] && typeof data[CACHE_KEY] === "object" ? data[CACHE_KEY] : {};
+}
+async function cacheAnalysis(videoId, data) {
+  if (!videoId) return;
+  const cache = await getCache();
+  cache[videoId] = { data, saved_at: Date.now() };
+  // keep only the most recent CACHE_MAX videos
+  const ids = Object.keys(cache).sort((a, b) => cache[b].saved_at - cache[a].saved_at);
+  ids.slice(CACHE_MAX).forEach((id) => delete cache[id]);
+  await chrome.storage.local.set({ [CACHE_KEY]: cache });
+}
+async function getCachedAnalysis(videoId) {
+  if (!videoId) return null;
+  const entry = (await getCache())[videoId];
+  return entry ? entry.data : null;
+}
+
 /* ───────────────────────── small helpers ───────────────────────── */
 function extractVideoId(url) {
   if (!url) return null;
@@ -54,12 +104,27 @@ async function getActiveTab() {
 async function refreshVideo() {
   const tab = await getActiveTab();
   currentVideoId = extractVideoId(tab && tab.url);
+  if (analyzing) return; // don't swap results out from under a running analysis
   if (currentVideoId) {
     el("video-info").textContent = "Ready to analyze the current video.";
     el("analyze-btn").disabled = false;
   } else {
     el("video-info").textContent = "Open a YouTube video, then analyze it.";
     el("analyze-btn").disabled = true;
+  }
+  if (currentVideoId === shownVideoId) return;
+  const cached = await getCachedAnalysis(currentVideoId);
+  if (cached) {
+    await render(cached);
+    el("video-info").textContent = "Showing your earlier analysis of this video.";
+    el("analyze-btn").textContent = "Re-analyze this video";
+    const warnings = cached.warnings || [];
+    setStatus(warnings.length ? "⚠ " + warnings.join(" | ") + " — click Re-analyze to retry the missing part." : "");
+  } else {
+    el("results").hidden = true;
+    shownVideoId = null;
+    el("analyze-btn").textContent = "Analyze this video";
+    setStatus("");
   }
 }
 function setStatus(msg, isError) {
@@ -93,19 +158,74 @@ async function refreshBadge() {
   const b = el("fc-badge");
   b.textContent = String(n);
   b.hidden = n === 0;
+  const nn = (await getNotes()).length;
+  const nb = el("notes-badge");
+  nb.textContent = String(nn);
+  nb.hidden = nn === 0;
+}
+
+// A ★ Save / ✓ Saved toggle. isSaved() and toggle() are async; toggle returns the new saved state.
+function saveButton(initiallySaved, toggle) {
+  const btn = document.createElement("button");
+  btn.className = "save-btn";
+  const setLabel = (saved) => {
+    btn.textContent = saved ? "✓ Saved" : "★ Save";
+    btn.classList.toggle("saved", saved);
+  };
+  setLabel(initiallySaved);
+  btn.addEventListener("click", async () => {
+    setLabel(await toggle());
+    await refreshBadge();
+  });
+  return btn;
+}
+
+function splitSentences(text) {
+  const t = String(text || "").trim();
+  if (!t) return [];
+  if (typeof Intl !== "undefined" && Intl.Segmenter) {
+    return [...new Intl.Segmenter("en", { granularity: "sentence" }).segment(t)]
+      .map((x) => x.segment.trim())
+      .filter(Boolean);
+  }
+  return [t];
 }
 
 /* ───────────────────────── analyze render ───────────────────────── */
 async function render(data) {
   currentVideo = data.video || { id: currentVideoId };
+  const vid = currentVideo.id || currentVideoId;
+  shownVideoId = vid;
+  const savedNotes = new Set((await getNotes()).map((n) => n.id));
+  const videoMeta = {
+    video_id: vid,
+    video_title: currentVideo.title || "",
+    video_url: currentVideo.url || `https://www.youtube.com/watch?v=${vid}`,
+  };
+  const noteToggle = (note) => {
+    const id = noteId(vid, note.kind, note.title || note.text);
+    return saveButton(savedNotes.has(id), async () => {
+      if ((await getNotes()).some((n) => n.id === id)) {
+        await removeNote(id);
+        return false;
+      }
+      await addNote({ ...note, ...videoMeta });
+      return true;
+    });
+  };
 
-  // Summary
-  if (data.summary) {
-    el("summary").textContent = data.summary;
-    el("summary-sec").hidden = false;
-  } else {
-    el("summary-sec").hidden = true;
-  }
+  // Summary — one savable point per sentence
+  const sumList = el("summary");
+  clear(sumList);
+  const points = splitSentences(data.summary);
+  points.forEach((p) => {
+    const li = document.createElement("li");
+    li.className = "point";
+    li.appendChild(div("point-text", p));
+    li.appendChild(noteToggle({ kind: "summary", text: p }));
+    sumList.appendChild(li);
+  });
+  el("summary-sec").hidden = points.length === 0;
 
   // Insights
   const ins = el("insights");
@@ -118,6 +238,12 @@ async function render(data) {
     card.appendChild(title);
     card.appendChild(desc);
     if (it.source_quote) card.appendChild(div("quote", `"${it.source_quote}"`));
+    card.appendChild(noteToggle({
+      kind: "insight",
+      title: it.title || "",
+      text: it.description || "",
+      quote: it.source_quote || "",
+    }));
     ins.appendChild(card);
   });
 
@@ -128,7 +254,9 @@ async function render(data) {
   el("q-head").hidden = questions.length === 0;
   questions.forEach((q) => {
     const li = document.createElement("li");
-    li.textContent = q;
+    li.className = "point";
+    li.appendChild(div("point-text", q));
+    li.appendChild(noteToggle({ kind: "question", text: q }));
     ql.appendChild(li);
   });
   el("insights-sec").hidden = (data.pm_insights || []).length === 0;
@@ -162,34 +290,22 @@ async function render(data) {
     }
 
     // Save button
-    const save = document.createElement("button");
-    save.className = "save-btn";
-    const id = cardId(currentVideo.id || currentVideoId, e.phrase);
-    const setLabel = (saved) => {
-      save.textContent = saved ? "✓ Saved" : "★ Save";
-      save.classList.toggle("saved", saved);
-    };
-    setLabel(savedIds.has(id));
-    save.addEventListener("click", async () => {
-      const already = (await getDeck()).some((c) => c.id === id);
-      if (already) {
+    const id = cardId(vid, e.phrase);
+    const save = saveButton(savedIds.has(id), async () => {
+      if ((await getDeck()).some((c) => c.id === id)) {
         await removeCard(id);
-        setLabel(false);
-      } else {
-        await addCard({
-          phrase: e.phrase,
-          meaning: e.meaning || "",
-          example: e.example || "",
-          usage_tip: e.usage_tip || "",
-          timestamp: e.timestamp ?? null,
-          timestamp_url: e.timestamp_url || null,
-          video_id: currentVideo.id || currentVideoId,
-          video_title: currentVideo.title || "",
-          video_url: currentVideo.url || `https://www.youtube.com/watch?v=${currentVideo.id || currentVideoId}`,
-        });
-        setLabel(true);
+        return false;
       }
-      await refreshBadge();
+      await addCard({
+        phrase: e.phrase,
+        meaning: e.meaning || "",
+        example: e.example || "",
+        usage_tip: e.usage_tip || "",
+        timestamp: e.timestamp ?? null,
+        timestamp_url: e.timestamp_url || null,
+        ...videoMeta,
+      });
+      return true;
     });
     card.appendChild(save);
 
@@ -230,6 +346,8 @@ async function analyze() {
   const backend = (el("backend-url").value.trim() || DEFAULT_BACKEND).replace(/\/$/, "");
   await chrome.storage.local.set({ backend });
 
+  analyzing = true;
+  const analyzedId = currentVideoId;
   el("analyze-btn").disabled = true;
   el("results").hidden = true;
   setStatus("Analyzing… fetching transcript + AI (~15s).");
@@ -253,7 +371,10 @@ async function analyze() {
       }
     }
     if (!data.success) throw new Error(data.error || "Analysis failed");
+    await cacheAnalysis((data.video && data.video.id) || extractVideoId(youtubeUrl), data);
     await render(data);
+    el("video-info").textContent = "Ready to analyze the current video.";
+    el("analyze-btn").textContent = "Re-analyze this video";
     // A partial result: one half came back, the other errored (usually a transient 503).
     // Show what we got and say what's missing rather than discarding the lot.
     const warnings = data.warnings || [];
@@ -264,7 +385,10 @@ async function analyze() {
     const conn = /Failed to fetch|NetworkError/i.test(msg) ? ` — can't reach the backend at ${backend}. Is it running? If it's on a different port, set its URL in ⚙ Settings → Backend.` : "";
     setStatus("⚠ " + msg + hint + conn, true);
   } finally {
+    analyzing = false;
     el("analyze-btn").disabled = false;
+    // the user switched videos mid-analysis: show the right one now
+    if (currentVideoId !== analyzedId) refreshVideo();
   }
 }
 
@@ -532,14 +656,107 @@ async function wpResetExported() {
   await openWallpaper();
 }
 
+/* ───────────────────────── notes view ───────────────────────── */
+const KIND_LABEL = { summary: "Summary", insight: "Insight", question: "Question" };
+
+async function openNotes() {
+  const notes = await getNotes();
+  el("notes-count").textContent = `${notes.length} note${notes.length === 1 ? "" : "s"}`;
+  const list = el("notes-list");
+  clear(list);
+  el("notes-empty").hidden = notes.length > 0;
+
+  // group by video, newest video first, notes in the order they were saved
+  const groups = new Map();
+  notes.forEach((n) => {
+    if (!groups.has(n.video_id)) groups.set(n.video_id, []);
+    groups.get(n.video_id).push(n);
+  });
+  [...groups.values()].reverse().forEach((items) => {
+    const g = div("note-group");
+    const head = document.createElement("a");
+    head.className = "note-video";
+    head.textContent = items[0].video_title || items[0].video_url || "Untitled video";
+    head.href = items[0].video_url || "#";
+    head.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      if (items[0].video_url) chrome.tabs.create({ url: items[0].video_url });
+    });
+    g.appendChild(head);
+    items.forEach((n) => {
+      const row = div("note");
+      row.appendChild(div("note-kind", KIND_LABEL[n.kind] || n.kind));
+      if (n.title) row.appendChild(div("note-title", n.title));
+      if (n.text) row.appendChild(div("note-text", n.text));
+      if (n.quote) row.appendChild(div("quote", `"${n.quote}"`));
+      const del = document.createElement("button");
+      del.className = "note-del";
+      del.title = "Delete note";
+      del.textContent = "✕";
+      del.addEventListener("click", async () => {
+        await removeNote(n.id);
+        await refreshBadge();
+        await openNotes();
+      });
+      row.appendChild(del);
+      g.appendChild(row);
+    });
+    list.appendChild(g);
+  });
+}
+
+function notesMarkdown(notes) {
+  const groups = new Map();
+  notes.forEach((n) => {
+    if (!groups.has(n.video_id)) groups.set(n.video_id, []);
+    groups.get(n.video_id).push(n);
+  });
+  const out = [];
+  groups.forEach((items) => {
+    out.push(`## ${items[0].video_title || "Untitled video"}`, items[0].video_url || "", "");
+    items.forEach((n) => {
+      const body = n.title ? `**${n.title}** — ${n.text}` : n.text;
+      out.push(`- ${body}`);
+      if (n.quote) out.push(`  > "${n.quote}"`);
+    });
+    out.push("");
+  });
+  return out.join("\n");
+}
+async function exportNotesMd() {
+  const notes = await getNotes();
+  if (!notes.length) return;
+  download(`worklish-notes-${dateStamp()}.md`, notesMarkdown(notes), "text/markdown");
+}
+async function copyNotes() {
+  const notes = await getNotes();
+  if (!notes.length) return;
+  await navigator.clipboard.writeText(notesMarkdown(notes));
+  const b = el("notes-copy");
+  b.textContent = "Copied";
+  setTimeout(() => (b.textContent = "Copy"), 1200);
+}
+async function clearNotes() {
+  const notes = await getNotes();
+  if (!notes.length) return;
+  if (!confirm(`Delete all ${notes.length} notes? This can't be undone.`)) return;
+  await setNotes([]);
+  await refreshBadge();
+  await openNotes();
+}
+
 /* ───────────────────────── view switching ───────────────────────── */
 function showView(which) {
-  const analyze = which === "analyze";
-  el("view-analyze").hidden = !analyze;
-  el("view-flashcards").hidden = analyze;
-  el("tab-analyze").classList.toggle("active", analyze);
-  el("tab-flashcards").classList.toggle("active", !analyze);
-  if (!analyze) openFlashcards();
+  ["analyze", "flashcards", "notes"].forEach((v) => {
+    el(`view-${v}`).hidden = v !== which;
+    el(`tab-${v}`).classList.toggle("active", v === which);
+  });
+  if (which === "flashcards") openFlashcards();
+  if (which === "notes") openNotes();
+  if (which === "analyze" && !analyzing) {
+    shownVideoId = null; // re-render so ★ buttons reflect deletes made in other tabs
+    refreshVideo();
+  }
 }
 
 /* ───────────────────────── init ───────────────────────── */
@@ -554,6 +771,10 @@ function showView(which) {
   });
   el("tab-analyze").addEventListener("click", () => showView("analyze"));
   el("tab-flashcards").addEventListener("click", () => showView("flashcards"));
+  el("tab-notes").addEventListener("click", () => showView("notes"));
+  el("notes-md").addEventListener("click", exportNotesMd);
+  el("notes-copy").addEventListener("click", copyNotes);
+  el("notes-clear").addEventListener("click", clearNotes);
 
   el("fc-card").addEventListener("click", flip);
   el("fc-again").addEventListener("click", again);
