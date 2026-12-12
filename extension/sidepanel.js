@@ -673,7 +673,7 @@ async function openNotes() {
   const unsent = notes.filter((n) => !sent.has(n.id)).length;
   el("notes-count").textContent = `${notes.length} note${notes.length === 1 ? "" : "s"}`;
   el("notes-send").disabled = unsent === 0;
-  el("notes-send").textContent = unsent ? `→ Notes-Clipper (${unsent})` : "→ Notes-Clipper";
+  el("notes-send").textContent = unsent ? `→ Send ${unsent} to Notes-Clipper` : "✓ All sent to Notes-Clipper";
   const list = el("notes-list");
   clear(list);
   el("notes-empty").hidden = notes.length > 0;
