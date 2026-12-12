@@ -536,6 +536,91 @@ async function exportJson() {
   if (!deck.length) return;
   download(`worklish-flashcards-${dateStamp()}.json`, JSON.stringify(deck, null, 2), "application/json");
 }
+// Parses the CSV this panel exports (RFC 4180: quoted fields, "" escapes, newlines inside quotes).
+function parseCsv(text) {
+  const rows = [];
+  let row = [], field = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) {
+      if (ch === '"' && text[i + 1] === '"') { field += '"'; i++; }
+      else if (ch === '"') q = false;
+      else field += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === ",") { row.push(field); field = ""; }
+    else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      row.push(field); rows.push(row); row = []; field = "";
+    } else field += ch;
+  }
+  if (field || row.length) { row.push(field); rows.push(row); }
+  const [head, ...body] = rows.filter((r) => r.some((c) => c.trim()));
+  if (!head) return [];
+  const cols = head.map((h) => h.trim().toLowerCase());
+  return body.map((r) => Object.fromEntries(cols.map((c, i) => [c, r[i] ?? ""])));
+}
+function videoIdFromUrl(url) {
+  return extractVideoId(url || "");
+}
+// Turns one imported row (JSON export, CSV export, or a hand-made sheet) into a deck card.
+function normalizeCard(raw) {
+  const phrase = String(raw.phrase || "").trim();
+  if (!phrase) return null;
+  const video_id = raw.video_id || videoIdFromUrl(raw.video_url) || videoIdFromUrl(raw.timestamp_url) || "imported";
+  const ts = raw.timestamp === "" || raw.timestamp == null ? null : Number(raw.timestamp);
+  return {
+    id: cardId(video_id, phrase),
+    phrase,
+    meaning: String(raw.meaning || ""),
+    example: String(raw.example || ""),
+    usage_tip: String(raw.usage_tip || ""),
+    timestamp: Number.isFinite(ts) ? ts : null,
+    // CSV exports carry no timestamp_url; rebuild it so "Play moment" still works
+    timestamp_url: raw.timestamp_url ||
+      (Number.isFinite(ts) && /^[\w-]{11}$/.test(video_id) ? `https://www.youtube.com/watch?v=${video_id}&t=${Math.floor(ts)}s` : null),
+    video_id,
+    video_title: String(raw.video_title || ""),
+    video_url: raw.video_url || "",
+    added_at: raw.added_at || new Date().toISOString(),
+  };
+}
+async function importDeck(file) {
+  const status = el("fc-import-status");
+  const say = (msg, isError) => {
+    status.hidden = false;
+    status.textContent = msg;
+    status.classList.toggle("error", !!isError);
+  };
+  try {
+    const text = await file.text();
+    let rows;
+    if (/\.json$/i.test(file.name) || /^\s*[\[{]/.test(text)) {
+      const parsed = JSON.parse(text);
+      rows = Array.isArray(parsed) ? parsed : parsed.flashcards || parsed.cards || [];
+    } else {
+      rows = parseCsv(text);
+    }
+    const cards = rows.map(normalizeCard).filter(Boolean);
+    if (!cards.length) throw new Error("no cards found (each needs a \"phrase\")");
+    const deck = await getDeck();
+    const have = new Set(deck.map((c) => c.id));
+    let added = 0;
+    for (const c of cards) {
+      if (have.has(c.id)) continue; // same phrase from the same video is already in the deck
+      deck.push(c);
+      have.add(c.id);
+      added++;
+    }
+    await setDeck(deck);
+    await refreshBadge();
+    await openFlashcards();
+    const skipped = cards.length - added;
+    say(`✓ Imported ${added} card${added === 1 ? "" : "s"}` + (skipped ? ` · ${skipped} already in your deck, skipped` : "") + ".");
+  } catch (e) {
+    say("⚠ Import failed: " + (e?.message || e), true);
+  }
+}
+
 async function clearDeck() {
   const deck = await getDeck();
   if (!deck.length) return;
@@ -927,6 +1012,12 @@ function showView(which) {
   el("fc-csv").addEventListener("click", exportCsv);
   el("fc-json").addEventListener("click", exportJson);
   el("fc-clear").addEventListener("click", clearDeck);
+  el("fc-import").addEventListener("click", () => el("fc-import-file").click());
+  el("fc-import-file").addEventListener("change", async (ev) => {
+    const f = ev.target.files && ev.target.files[0];
+    ev.target.value = ""; // allow picking the same file again
+    if (f) await importDeck(f);
+  });
   el("fc-wallpaper-open").addEventListener("click", openWallpaper);
   el("wp-shuffle").addEventListener("click", wpPreview);
   el("wp-download").addEventListener("click", wpDownloadAll);

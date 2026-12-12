@@ -60,13 +60,16 @@
       <div class="fc-actions">
         <button id="fc-csv" title="Export CSV (Anki / Quizlet)">CSV</button>
         <button id="fc-json" title="Export JSON backup">JSON</button>
+        <button id="fc-import" title="Import a Worklish JSON or CSV export">Import</button>
         <button id="fc-clear" title="Delete all cards">Clear</button>
+        <input id="fc-import-file" type="file" accept=".json,.csv,application/json,text/csv" hidden />
       </div>
     </div>
 
     <button id="fc-wallpaper-open" class="fc-wallpaper-cta" hidden>📱 Make iPhone wallpapers</button>
 
-    <div id="fc-empty" class="muted">No cards yet. Analyze a video and tap <b>★ Save</b> on an expression to start your deck. It accumulates across sessions.</div>
+    <div id="fc-empty" class="muted">No cards yet. Analyze a video and tap <b>★ Save</b> on an expression to start your deck. It accumulates across sessions. Have an exported deck? Tap <b>Import</b>.</div>
+    <div id="fc-import-status" class="status" hidden></div>
 
     <div id="fc-study" hidden>
       <div id="fc-progress" class="fc-progress"></div>
