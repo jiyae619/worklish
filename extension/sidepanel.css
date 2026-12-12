@@ -216,3 +216,6 @@ ul.points .save-btn { margin-top: 0; flex-shrink: 0; }
   color: var(--muted); cursor: pointer; font-size: 13px; padding: 2px 4px;
 }
 .note-del:hover { color: #9a2b27; }
+.note-sent { margin-left: 8px; color: var(--green); letter-spacing: 0.04em; }
+#notes-send:disabled, #notes-send:disabled:hover { opacity: 0.4; cursor: default; background: transparent; color: var(--ink); border-style: dashed; }
+#notes-status { margin: 0 0 14px; }

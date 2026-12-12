@@ -26,6 +26,7 @@ It's just a UI — all the analysis (and your API keys) stay in the backend.
 ## Notes
 
 - Each summary sentence, insight and reflection question has its own **★ Save** button. Saved points go to the **Notes** tab, grouped by video, and persist across sessions like flashcards.
+- **→ Notes-Clipper** sends every note not yet sent to [Notes-Clipper](https://github.com/jiyae619/notes-clipper): one `capture/1` record per video lands in `~/Downloads/notes-inbox/`, and its watcher files the points into your topic notes. Sent notes are marked **✓ in Notes-Clipper** and never sent twice.
 - **Copy** puts all notes on the clipboard as Markdown; **MD** downloads them as a `.md` file; **✕** deletes one note.
 
 ## Results stay put

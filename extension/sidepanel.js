@@ -2,6 +2,7 @@ const DEFAULT_BACKEND = "http://localhost:5001";
 const DECK_KEY = "flashcards";
 const WP_EXPORTED_KEY = "wallpaper_exported";
 const NOTES_KEY = "notes";
+const NOTES_SENT_KEY = "notes_sent"; // note ids already handed to Notes-Clipper
 const CACHE_KEY = "analysis_cache"; // last analysis per video, so reopening the panel restores it
 const CACHE_MAX = 30;
 
@@ -62,6 +63,13 @@ async function addNote(note) {
   notes.push({ id, ...note, added_at: new Date().toISOString() });
   await setNotes(notes);
   return true;
+}
+async function getSent() {
+  const data = await chrome.storage.local.get(NOTES_SENT_KEY);
+  return new Set(Array.isArray(data[NOTES_SENT_KEY]) ? data[NOTES_SENT_KEY] : []);
+}
+async function setSent(set) {
+  await chrome.storage.local.set({ [NOTES_SENT_KEY]: [...set] });
 }
 async function removeNote(id) {
   const notes = (await getNotes()).filter((n) => n.id !== id);
@@ -661,7 +669,11 @@ const KIND_LABEL = { summary: "Summary", insight: "Insight", question: "Question
 
 async function openNotes() {
   const notes = await getNotes();
+  const sent = await getSent();
+  const unsent = notes.filter((n) => !sent.has(n.id)).length;
   el("notes-count").textContent = `${notes.length} note${notes.length === 1 ? "" : "s"}`;
+  el("notes-send").disabled = unsent === 0;
+  el("notes-send").textContent = unsent ? `→ Notes-Clipper (${unsent})` : "→ Notes-Clipper";
   const list = el("notes-list");
   clear(list);
   el("notes-empty").hidden = notes.length > 0;
@@ -685,7 +697,9 @@ async function openNotes() {
     g.appendChild(head);
     items.forEach((n) => {
       const row = div("note");
-      row.appendChild(div("note-kind", KIND_LABEL[n.kind] || n.kind));
+      const kind = div("note-kind", KIND_LABEL[n.kind] || n.kind);
+      if (sent.has(n.id)) kind.appendChild(Object.assign(document.createElement("span"), { className: "note-sent", textContent: "✓ in Notes-Clipper" }));
+      row.appendChild(kind);
       if (n.title) row.appendChild(div("note-title", n.title));
       if (n.text) row.appendChild(div("note-text", n.text));
       if (n.quote) row.appendChild(div("quote", `"${n.quote}"`));
@@ -741,8 +755,135 @@ async function clearNotes() {
   if (!notes.length) return;
   if (!confirm(`Delete all ${notes.length} notes? This can't be undone.`)) return;
   await setNotes([]);
+  await setSent(new Set());
   await refreshBadge();
   await openNotes();
+}
+
+/* ───────────────────────── send to Notes-Clipper ─────────────────────────
+   Notes-Clipper's watcher files any capture record (format capture/1, see
+   notes-clipper/docs/capture-record.md) that lands in ~/Downloads/notes-inbox/.
+   One record per video; each saved point is one clip. */
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+function clipperSlug(title) {
+  return (
+    String(title || "")
+      .normalize("NFKD").replace(/[\u0300-\u036f]/g, "").normalize("NFC")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 50) || "worklish"
+  );
+}
+function buildCaptureRecord(items, now) {
+  const first = items[0];
+  const url = first.video_url || `https://www.youtube.com/watch?v=${first.video_id}`;
+  const title = first.video_title || "YouTube video";
+  const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+  const lines = [
+    "---",
+    "record: capture/1",
+    "source_type: web",
+    `title: ${JSON.stringify(title)}`, // a JSON string is a valid YAML double-quoted string
+    `source: ${JSON.stringify(url)}`,
+    `captured: ${stamp}`,
+    "language: en",
+    "---",
+    "",
+    `# ${title}`,
+    "",
+    `Source: [youtube.com](${url})`,
+    "",
+  ];
+  items.forEach((n, i) => {
+    lines.push(`## Clip ${i + 1} — ${KIND_LABEL[n.kind] || n.kind}`, "");
+    const body = n.title ? `**${n.title}** — ${n.text}` : n.text;
+    String(body).split("\n").forEach((l) => lines.push("> " + l));
+    if (n.quote) lines.push(">", `> Quote from the video: "${n.quote}"`);
+    lines.push("");
+  });
+  lines.push(
+    "## My note",
+    "",
+    "Saved from Worklish. Each clip is a point Worklish's AI wrote about this video " +
+      "(a summary sentence, an insight or a reflection question), kept as I saved it. " +
+      "Lines marked \"Quote from the video\" are from its transcript.",
+    ""
+  );
+  return lines.join("\n");
+}
+// Resolves once the file is fully on disk: the watcher routes any *.md it sees.
+function downloadAndWait(options, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    chrome.downloads.download(options, (id) => {
+      if (chrome.runtime.lastError || id == null) {
+        reject(new Error(chrome.runtime.lastError?.message || "download rejected"));
+        return;
+      }
+      let timer = null;
+      const finish = (err) => {
+        clearTimeout(timer);
+        chrome.downloads.onChanged.removeListener(onChanged);
+        err ? reject(err) : resolve(id);
+      };
+      const onChanged = (d) => {
+        if (d.id !== id) return;
+        if (d.state?.current === "complete") finish(null);
+        else if (d.state?.current === "interrupted") finish(new Error(d.error?.current || "interrupted"));
+      };
+      timer = setTimeout(() => finish(new Error("download timed out")), timeoutMs);
+      chrome.downloads.onChanged.addListener(onChanged);
+      chrome.downloads.search({ id }, (found) => {
+        const it = found?.[0];
+        if (it?.state === "complete") finish(null);
+        else if (it?.state === "interrupted") finish(new Error(it.error || "interrupted"));
+      });
+    });
+  });
+}
+let sending = false;
+async function sendToClipper() {
+  if (sending) return;
+  sending = true;
+  el("notes-send").disabled = true;
+  const status = el("notes-status");
+  try {
+    const sent = await getSent();
+    const fresh = (await getNotes()).filter((n) => !sent.has(n.id));
+    if (!fresh.length) return;
+    const groups = new Map();
+    fresh.forEach((n) => {
+      if (!groups.has(n.video_id)) groups.set(n.video_id, []);
+      groups.get(n.video_id).push(n);
+    });
+    const now = new Date();
+    const hms = `${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+    let files = 0;
+    for (const items of groups.values()) {
+      const stem = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}-worklish-${clipperSlug(items[0].video_title)}-${hms}`;
+      const blobUrl = URL.createObjectURL(new Blob([buildCaptureRecord(items, now)], { type: "text/markdown;charset=utf-8" }));
+      try {
+        await downloadAndWait({ url: blobUrl, filename: `notes-inbox/${stem}.md`, saveAs: false, conflictAction: "uniquify" });
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+      items.forEach((n) => sent.add(n.id)); // mark only what actually landed
+      await setSent(sent);
+      files++;
+    }
+    status.hidden = false;
+    status.classList.remove("error");
+    status.textContent = `✓ Sent ${fresh.length} note${fresh.length === 1 ? "" : "s"} (${files} capture${files === 1 ? "" : "s"}) to ~/Downloads/notes-inbox/. Notes-Clipper files them into your notes in the background.`;
+  } catch (e) {
+    status.hidden = false;
+    status.classList.add("error");
+    status.textContent = "⚠ Send failed: " + (e?.message || e) + ". Unsent notes stay marked as unsent.";
+  } finally {
+    sending = false;
+    await openNotes();
+  }
 }
 
 /* ───────────────────────── view switching ───────────────────────── */
@@ -773,6 +914,7 @@ function showView(which) {
   el("tab-flashcards").addEventListener("click", () => showView("flashcards"));
   el("tab-notes").addEventListener("click", () => showView("notes"));
   el("notes-md").addEventListener("click", exportNotesMd);
+  el("notes-send").addEventListener("click", sendToClipper);
   el("notes-copy").addEventListener("click", copyNotes);
   el("notes-clear").addEventListener("click", clearNotes);
 
