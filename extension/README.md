@@ -21,7 +21,7 @@ It's just a UI — all the analysis (and your API keys) stay in the backend.
 
 - Tap **★ Save** on any expression to add it to your flashcard deck. It's stored locally in the browser (`chrome.storage.local`) and **accumulates across sessions** — it persists through restarts until you clear it.
 - Open the **Flashcards** tab to study: tap a card to flip it (phrase → meaning + example + usage tip), then **Got it** / **Again** (Again requeues the card later in the session). **▶ Play moment** opens the source video at that timestamp.
-- **CSV** exports an Anki/Quizlet-importable file; **JSON** is a full backup. The deck lives per browser profile (`chrome.storage.local`), so exporting is also your backup.
+- **CSV** exports an Anki/Quizlet-importable file; **JSON** is a full backup. The deck lives per browser profile (`chrome.storage.local`), so exporting is also your backup. **Import** reads a JSON or CSV export back in (also from another browser or an older copy of the extension); cards already in the deck are skipped.
 
 ## Notes
 
