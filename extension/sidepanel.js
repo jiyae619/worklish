@@ -1,10 +1,16 @@
 const DEFAULT_BACKEND = "http://localhost:5001";
 const DECK_KEY = "flashcards";
 const WP_EXPORTED_KEY = "wallpaper_exported";
+const NOTES_KEY = "notes";
+const NOTES_SENT_KEY = "notes_sent"; // note ids already handed to Notes-Clipper
+const CACHE_KEY = "analysis_cache"; // last analysis per video, so reopening the panel restores it
+const CACHE_MAX = 30;
 
 const el = (id) => document.getElementById(id);
 let currentVideoId = null;
 let currentVideo = null; // {id, title, url, ...} from the most recent analysis
+let shownVideoId = null; // video whose results are on screen
+let analyzing = false;
 
 /* ───────────────────────── deck storage (persists across sessions) ───────────────────────── */
 async function getDeck() {
@@ -39,6 +45,58 @@ async function removeCard(id) {
   return deck;
 }
 
+/* ───────────────────────── notes storage (summary / insight / question points) ───────────────────────── */
+async function getNotes() {
+  const data = await chrome.storage.local.get(NOTES_KEY);
+  return Array.isArray(data[NOTES_KEY]) ? data[NOTES_KEY] : [];
+}
+async function setNotes(notes) {
+  await chrome.storage.local.set({ [NOTES_KEY]: notes });
+}
+function noteId(videoId, kind, text) {
+  return `${videoId || "?"}::${kind}::${String(text || "").trim().toLowerCase()}`;
+}
+async function addNote(note) {
+  const notes = await getNotes();
+  const id = noteId(note.video_id, note.kind, note.title || note.text);
+  if (notes.some((n) => n.id === id)) return false;
+  notes.push({ id, ...note, added_at: new Date().toISOString() });
+  await setNotes(notes);
+  return true;
+}
+async function getSent() {
+  const data = await chrome.storage.local.get(NOTES_SENT_KEY);
+  return new Set(Array.isArray(data[NOTES_SENT_KEY]) ? data[NOTES_SENT_KEY] : []);
+}
+async function setSent(set) {
+  await chrome.storage.local.set({ [NOTES_SENT_KEY]: [...set] });
+}
+async function removeNote(id) {
+  const notes = (await getNotes()).filter((n) => n.id !== id);
+  await setNotes(notes);
+  return notes;
+}
+
+/* ───────────────────────── analysis cache (survives closing the panel) ───────────────────────── */
+async function getCache() {
+  const data = await chrome.storage.local.get(CACHE_KEY);
+  return data[CACHE_KEY] && typeof data[CACHE_KEY] === "object" ? data[CACHE_KEY] : {};
+}
+async function cacheAnalysis(videoId, data) {
+  if (!videoId) return;
+  const cache = await getCache();
+  cache[videoId] = { data, saved_at: Date.now() };
+  // keep only the most recent CACHE_MAX videos
+  const ids = Object.keys(cache).sort((a, b) => cache[b].saved_at - cache[a].saved_at);
+  ids.slice(CACHE_MAX).forEach((id) => delete cache[id]);
+  await chrome.storage.local.set({ [CACHE_KEY]: cache });
+}
+async function getCachedAnalysis(videoId) {
+  if (!videoId) return null;
+  const entry = (await getCache())[videoId];
+  return entry ? entry.data : null;
+}
+
 /* ───────────────────────── small helpers ───────────────────────── */
 function extractVideoId(url) {
   if (!url) return null;
@@ -54,12 +112,27 @@ async function getActiveTab() {
 async function refreshVideo() {
   const tab = await getActiveTab();
   currentVideoId = extractVideoId(tab && tab.url);
+  if (analyzing) return; // don't swap results out from under a running analysis
   if (currentVideoId) {
     el("video-info").textContent = "Ready to analyze the current video.";
     el("analyze-btn").disabled = false;
   } else {
     el("video-info").textContent = "Open a YouTube video, then analyze it.";
     el("analyze-btn").disabled = true;
+  }
+  if (currentVideoId === shownVideoId) return;
+  const cached = await getCachedAnalysis(currentVideoId);
+  if (cached) {
+    await render(cached);
+    el("video-info").textContent = "Showing your earlier analysis of this video.";
+    el("analyze-btn").textContent = "Re-analyze this video";
+    const warnings = cached.warnings || [];
+    setStatus(warnings.length ? "⚠ " + warnings.join(" | ") + " — click Re-analyze to retry the missing part." : "");
+  } else {
+    el("results").hidden = true;
+    shownVideoId = null;
+    el("analyze-btn").textContent = "Analyze this video";
+    setStatus("");
   }
 }
 function setStatus(msg, isError) {
@@ -93,19 +166,74 @@ async function refreshBadge() {
   const b = el("fc-badge");
   b.textContent = String(n);
   b.hidden = n === 0;
+  const nn = (await getNotes()).length;
+  const nb = el("notes-badge");
+  nb.textContent = String(nn);
+  nb.hidden = nn === 0;
+}
+
+// A ★ Save / ✓ Saved toggle. isSaved() and toggle() are async; toggle returns the new saved state.
+function saveButton(initiallySaved, toggle) {
+  const btn = document.createElement("button");
+  btn.className = "save-btn";
+  const setLabel = (saved) => {
+    btn.textContent = saved ? "✓ Saved" : "★ Save";
+    btn.classList.toggle("saved", saved);
+  };
+  setLabel(initiallySaved);
+  btn.addEventListener("click", async () => {
+    setLabel(await toggle());
+    await refreshBadge();
+  });
+  return btn;
+}
+
+function splitSentences(text) {
+  const t = String(text || "").trim();
+  if (!t) return [];
+  if (typeof Intl !== "undefined" && Intl.Segmenter) {
+    return [...new Intl.Segmenter("en", { granularity: "sentence" }).segment(t)]
+      .map((x) => x.segment.trim())
+      .filter(Boolean);
+  }
+  return [t];
 }
 
 /* ───────────────────────── analyze render ───────────────────────── */
 async function render(data) {
   currentVideo = data.video || { id: currentVideoId };
+  const vid = currentVideo.id || currentVideoId;
+  shownVideoId = vid;
+  const savedNotes = new Set((await getNotes()).map((n) => n.id));
+  const videoMeta = {
+    video_id: vid,
+    video_title: currentVideo.title || "",
+    video_url: currentVideo.url || `https://www.youtube.com/watch?v=${vid}`,
+  };
+  const noteToggle = (note) => {
+    const id = noteId(vid, note.kind, note.title || note.text);
+    return saveButton(savedNotes.has(id), async () => {
+      if ((await getNotes()).some((n) => n.id === id)) {
+        await removeNote(id);
+        return false;
+      }
+      await addNote({ ...note, ...videoMeta });
+      return true;
+    });
+  };
 
-  // Summary
-  if (data.summary) {
-    el("summary").textContent = data.summary;
-    el("summary-sec").hidden = false;
-  } else {
-    el("summary-sec").hidden = true;
-  }
+  // Summary — one savable point per sentence
+  const sumList = el("summary");
+  clear(sumList);
+  const points = splitSentences(data.summary);
+  points.forEach((p) => {
+    const li = document.createElement("li");
+    li.className = "point";
+    li.appendChild(div("point-text", p));
+    li.appendChild(noteToggle({ kind: "summary", text: p }));
+    sumList.appendChild(li);
+  });
+  el("summary-sec").hidden = points.length === 0;
 
   // Insights
   const ins = el("insights");
@@ -118,6 +246,12 @@ async function render(data) {
     card.appendChild(title);
     card.appendChild(desc);
     if (it.source_quote) card.appendChild(div("quote", `"${it.source_quote}"`));
+    card.appendChild(noteToggle({
+      kind: "insight",
+      title: it.title || "",
+      text: it.description || "",
+      quote: it.source_quote || "",
+    }));
     ins.appendChild(card);
   });
 
@@ -128,7 +262,9 @@ async function render(data) {
   el("q-head").hidden = questions.length === 0;
   questions.forEach((q) => {
     const li = document.createElement("li");
-    li.textContent = q;
+    li.className = "point";
+    li.appendChild(div("point-text", q));
+    li.appendChild(noteToggle({ kind: "question", text: q }));
     ql.appendChild(li);
   });
   el("insights-sec").hidden = (data.pm_insights || []).length === 0;
@@ -162,34 +298,22 @@ async function render(data) {
     }
 
     // Save button
-    const save = document.createElement("button");
-    save.className = "save-btn";
-    const id = cardId(currentVideo.id || currentVideoId, e.phrase);
-    const setLabel = (saved) => {
-      save.textContent = saved ? "✓ Saved" : "★ Save";
-      save.classList.toggle("saved", saved);
-    };
-    setLabel(savedIds.has(id));
-    save.addEventListener("click", async () => {
-      const already = (await getDeck()).some((c) => c.id === id);
-      if (already) {
+    const id = cardId(vid, e.phrase);
+    const save = saveButton(savedIds.has(id), async () => {
+      if ((await getDeck()).some((c) => c.id === id)) {
         await removeCard(id);
-        setLabel(false);
-      } else {
-        await addCard({
-          phrase: e.phrase,
-          meaning: e.meaning || "",
-          example: e.example || "",
-          usage_tip: e.usage_tip || "",
-          timestamp: e.timestamp ?? null,
-          timestamp_url: e.timestamp_url || null,
-          video_id: currentVideo.id || currentVideoId,
-          video_title: currentVideo.title || "",
-          video_url: currentVideo.url || `https://www.youtube.com/watch?v=${currentVideo.id || currentVideoId}`,
-        });
-        setLabel(true);
+        return false;
       }
-      await refreshBadge();
+      await addCard({
+        phrase: e.phrase,
+        meaning: e.meaning || "",
+        example: e.example || "",
+        usage_tip: e.usage_tip || "",
+        timestamp: e.timestamp ?? null,
+        timestamp_url: e.timestamp_url || null,
+        ...videoMeta,
+      });
+      return true;
     });
     card.appendChild(save);
 
@@ -230,6 +354,8 @@ async function analyze() {
   const backend = (el("backend-url").value.trim() || DEFAULT_BACKEND).replace(/\/$/, "");
   await chrome.storage.local.set({ backend });
 
+  analyzing = true;
+  const analyzedId = currentVideoId;
   el("analyze-btn").disabled = true;
   el("results").hidden = true;
   setStatus("Analyzing… fetching transcript + AI (~15s).");
@@ -253,7 +379,10 @@ async function analyze() {
       }
     }
     if (!data.success) throw new Error(data.error || "Analysis failed");
+    await cacheAnalysis((data.video && data.video.id) || extractVideoId(youtubeUrl), data);
     await render(data);
+    el("video-info").textContent = "Ready to analyze the current video.";
+    el("analyze-btn").textContent = "Re-analyze this video";
     // A partial result: one half came back, the other errored (usually a transient 503).
     // Show what we got and say what's missing rather than discarding the lot.
     const warnings = data.warnings || [];
@@ -264,7 +393,10 @@ async function analyze() {
     const conn = /Failed to fetch|NetworkError/i.test(msg) ? ` — can't reach the backend at ${backend}. Is it running? If it's on a different port, set its URL in ⚙ Settings → Backend.` : "";
     setStatus("⚠ " + msg + hint + conn, true);
   } finally {
+    analyzing = false;
     el("analyze-btn").disabled = false;
+    // the user switched videos mid-analysis: show the right one now
+    if (currentVideoId !== analyzedId) refreshVideo();
   }
 }
 
@@ -532,14 +664,240 @@ async function wpResetExported() {
   await openWallpaper();
 }
 
+/* ───────────────────────── notes view ───────────────────────── */
+const KIND_LABEL = { summary: "Summary", insight: "Insight", question: "Question" };
+
+async function openNotes() {
+  const notes = await getNotes();
+  const sent = await getSent();
+  const unsent = notes.filter((n) => !sent.has(n.id)).length;
+  el("notes-count").textContent = `${notes.length} note${notes.length === 1 ? "" : "s"}`;
+  el("notes-send").disabled = unsent === 0;
+  el("notes-send").textContent = unsent ? `→ Send ${unsent} to Notes-Clipper` : "✓ All sent to Notes-Clipper";
+  const list = el("notes-list");
+  clear(list);
+  el("notes-empty").hidden = notes.length > 0;
+
+  // group by video, newest video first, notes in the order they were saved
+  const groups = new Map();
+  notes.forEach((n) => {
+    if (!groups.has(n.video_id)) groups.set(n.video_id, []);
+    groups.get(n.video_id).push(n);
+  });
+  [...groups.values()].reverse().forEach((items) => {
+    const g = div("note-group");
+    const head = document.createElement("a");
+    head.className = "note-video";
+    head.textContent = items[0].video_title || items[0].video_url || "Untitled video";
+    head.href = items[0].video_url || "#";
+    head.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      if (items[0].video_url) chrome.tabs.create({ url: items[0].video_url });
+    });
+    g.appendChild(head);
+    items.forEach((n) => {
+      const row = div("note");
+      const kind = div("note-kind", KIND_LABEL[n.kind] || n.kind);
+      if (sent.has(n.id)) kind.appendChild(Object.assign(document.createElement("span"), { className: "note-sent", textContent: "✓ in Notes-Clipper" }));
+      row.appendChild(kind);
+      if (n.title) row.appendChild(div("note-title", n.title));
+      if (n.text) row.appendChild(div("note-text", n.text));
+      if (n.quote) row.appendChild(div("quote", `"${n.quote}"`));
+      const del = document.createElement("button");
+      del.className = "note-del";
+      del.title = "Delete note";
+      del.textContent = "✕";
+      del.addEventListener("click", async () => {
+        await removeNote(n.id);
+        await refreshBadge();
+        await openNotes();
+      });
+      row.appendChild(del);
+      g.appendChild(row);
+    });
+    list.appendChild(g);
+  });
+}
+
+function notesMarkdown(notes) {
+  const groups = new Map();
+  notes.forEach((n) => {
+    if (!groups.has(n.video_id)) groups.set(n.video_id, []);
+    groups.get(n.video_id).push(n);
+  });
+  const out = [];
+  groups.forEach((items) => {
+    out.push(`## ${items[0].video_title || "Untitled video"}`, items[0].video_url || "", "");
+    items.forEach((n) => {
+      const body = n.title ? `**${n.title}** — ${n.text}` : n.text;
+      out.push(`- ${body}`);
+      if (n.quote) out.push(`  > "${n.quote}"`);
+    });
+    out.push("");
+  });
+  return out.join("\n");
+}
+async function exportNotesMd() {
+  const notes = await getNotes();
+  if (!notes.length) return;
+  download(`worklish-notes-${dateStamp()}.md`, notesMarkdown(notes), "text/markdown");
+}
+async function copyNotes() {
+  const notes = await getNotes();
+  if (!notes.length) return;
+  await navigator.clipboard.writeText(notesMarkdown(notes));
+  const b = el("notes-copy");
+  b.textContent = "Copied";
+  setTimeout(() => (b.textContent = "Copy"), 1200);
+}
+async function clearNotes() {
+  const notes = await getNotes();
+  if (!notes.length) return;
+  if (!confirm(`Delete all ${notes.length} notes? This can't be undone.`)) return;
+  await setNotes([]);
+  await setSent(new Set());
+  await refreshBadge();
+  await openNotes();
+}
+
+/* ───────────────────────── send to Notes-Clipper ─────────────────────────
+   Notes-Clipper's watcher files any capture record (format capture/1, see
+   notes-clipper/docs/capture-record.md) that lands in ~/Downloads/notes-inbox/.
+   One record per video; each saved point is one clip. */
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+function clipperSlug(title) {
+  return (
+    String(title || "")
+      .normalize("NFKD").replace(/[\u0300-\u036f]/g, "").normalize("NFC")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 50) || "worklish"
+  );
+}
+function buildCaptureRecord(items, now) {
+  const first = items[0];
+  const url = first.video_url || `https://www.youtube.com/watch?v=${first.video_id}`;
+  const title = first.video_title || "YouTube video";
+  const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+  const lines = [
+    "---",
+    "record: capture/1",
+    "source_type: web",
+    `title: ${JSON.stringify(title)}`, // a JSON string is a valid YAML double-quoted string
+    `source: ${JSON.stringify(url)}`,
+    `captured: ${stamp}`,
+    "language: en",
+    "---",
+    "",
+    `# ${title}`,
+    "",
+    `Source: [youtube.com](${url})`,
+    "",
+  ];
+  items.forEach((n, i) => {
+    lines.push(`## Clip ${i + 1} — ${KIND_LABEL[n.kind] || n.kind}`, "");
+    const body = n.title ? `**${n.title}** — ${n.text}` : n.text;
+    String(body).split("\n").forEach((l) => lines.push("> " + l));
+    if (n.quote) lines.push(">", `> Quote from the video: "${n.quote}"`);
+    lines.push("");
+  });
+  lines.push(
+    "## My note",
+    "",
+    "Saved from Worklish. Each clip is a point Worklish's AI wrote about this video " +
+      "(a summary sentence, an insight or a reflection question), kept as I saved it. " +
+      "Lines marked \"Quote from the video\" are from its transcript.",
+    ""
+  );
+  return lines.join("\n");
+}
+// Resolves once the file is fully on disk: the watcher routes any *.md it sees.
+function downloadAndWait(options, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    chrome.downloads.download(options, (id) => {
+      if (chrome.runtime.lastError || id == null) {
+        reject(new Error(chrome.runtime.lastError?.message || "download rejected"));
+        return;
+      }
+      let timer = null;
+      const finish = (err) => {
+        clearTimeout(timer);
+        chrome.downloads.onChanged.removeListener(onChanged);
+        err ? reject(err) : resolve(id);
+      };
+      const onChanged = (d) => {
+        if (d.id !== id) return;
+        if (d.state?.current === "complete") finish(null);
+        else if (d.state?.current === "interrupted") finish(new Error(d.error?.current || "interrupted"));
+      };
+      timer = setTimeout(() => finish(new Error("download timed out")), timeoutMs);
+      chrome.downloads.onChanged.addListener(onChanged);
+      chrome.downloads.search({ id }, (found) => {
+        const it = found?.[0];
+        if (it?.state === "complete") finish(null);
+        else if (it?.state === "interrupted") finish(new Error(it.error || "interrupted"));
+      });
+    });
+  });
+}
+let sending = false;
+async function sendToClipper() {
+  if (sending) return;
+  sending = true;
+  el("notes-send").disabled = true;
+  const status = el("notes-status");
+  try {
+    const sent = await getSent();
+    const fresh = (await getNotes()).filter((n) => !sent.has(n.id));
+    if (!fresh.length) return;
+    const groups = new Map();
+    fresh.forEach((n) => {
+      if (!groups.has(n.video_id)) groups.set(n.video_id, []);
+      groups.get(n.video_id).push(n);
+    });
+    const now = new Date();
+    const hms = `${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+    let files = 0;
+    for (const items of groups.values()) {
+      const stem = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}-worklish-${clipperSlug(items[0].video_title)}-${hms}`;
+      const blobUrl = URL.createObjectURL(new Blob([buildCaptureRecord(items, now)], { type: "text/markdown;charset=utf-8" }));
+      try {
+        await downloadAndWait({ url: blobUrl, filename: `notes-inbox/${stem}.md`, saveAs: false, conflictAction: "uniquify" });
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+      items.forEach((n) => sent.add(n.id)); // mark only what actually landed
+      await setSent(sent);
+      files++;
+    }
+    status.hidden = false;
+    status.classList.remove("error");
+    status.textContent = `✓ Sent ${fresh.length} note${fresh.length === 1 ? "" : "s"} (${files} capture${files === 1 ? "" : "s"}) to ~/Downloads/notes-inbox/. Notes-Clipper files them into your notes in the background.`;
+  } catch (e) {
+    status.hidden = false;
+    status.classList.add("error");
+    status.textContent = "⚠ Send failed: " + (e?.message || e) + ". Unsent notes stay marked as unsent.";
+  } finally {
+    sending = false;
+    await openNotes();
+  }
+}
+
 /* ───────────────────────── view switching ───────────────────────── */
 function showView(which) {
-  const analyze = which === "analyze";
-  el("view-analyze").hidden = !analyze;
-  el("view-flashcards").hidden = analyze;
-  el("tab-analyze").classList.toggle("active", analyze);
-  el("tab-flashcards").classList.toggle("active", !analyze);
-  if (!analyze) openFlashcards();
+  ["analyze", "flashcards", "notes"].forEach((v) => {
+    el(`view-${v}`).hidden = v !== which;
+    el(`tab-${v}`).classList.toggle("active", v === which);
+  });
+  if (which === "flashcards") openFlashcards();
+  if (which === "notes") openNotes();
+  if (which === "analyze" && !analyzing) {
+    shownVideoId = null; // re-render so ★ buttons reflect deletes made in other tabs
+    refreshVideo();
+  }
 }
 
 /* ───────────────────────── init ───────────────────────── */
@@ -554,6 +912,11 @@ function showView(which) {
   });
   el("tab-analyze").addEventListener("click", () => showView("analyze"));
   el("tab-flashcards").addEventListener("click", () => showView("flashcards"));
+  el("tab-notes").addEventListener("click", () => showView("notes"));
+  el("notes-md").addEventListener("click", exportNotesMd);
+  el("notes-send").addEventListener("click", sendToClipper);
+  el("notes-copy").addEventListener("click", copyNotes);
+  el("notes-clear").addEventListener("click", clearNotes);
 
   el("fc-card").addEventListener("click", flip);
   el("fc-again").addEventListener("click", again);

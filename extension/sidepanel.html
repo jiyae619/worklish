@@ -12,6 +12,7 @@
   <nav class="tabs">
     <button id="tab-analyze" class="tab active">Analyze</button>
     <button id="tab-flashcards" class="tab">Flashcards <span id="fc-badge" class="badge" hidden>0</span></button>
+    <button id="tab-notes" class="tab">Notes <span id="notes-badge" class="badge" hidden>0</span></button>
   </nav>
 
   <!-- ───────── ANALYZE VIEW ───────── -->
@@ -24,14 +25,14 @@
     <div id="results" hidden>
       <section id="summary-sec" hidden>
         <h2>Summary</h2>
-        <p id="summary"></p>
+        <ul id="summary" class="points"></ul>
       </section>
 
       <section id="insights-sec" hidden>
         <h2>Insights</h2>
         <div id="insights"></div>
         <h3 id="q-head" hidden>Questions to reflect on</h3>
-        <ul id="questions"></ul>
+        <ul id="questions" class="points"></ul>
       </section>
 
       <section id="expr-sec" hidden>
@@ -112,6 +113,23 @@
       <button id="wp-back" class="fc-link">← back to cards</button>
     </div>
 
+  </div>
+
+  <!-- ───────── NOTES VIEW ───────── -->
+  <div id="view-notes" hidden>
+    <div class="fc-bar">
+      <span id="notes-count">0 notes</span>
+      <div class="fc-actions">
+        <button id="notes-copy" title="Copy all notes as Markdown">Copy</button>
+        <button id="notes-md" title="Download Markdown file">MD</button>
+        <button id="notes-clear" title="Delete all notes">Clear</button>
+      </div>
+    </div>
+    <button id="notes-send" class="fc-wallpaper-cta" disabled>→ Send to Notes-Clipper</button>
+    <p class="muted notes-hint">★ Save only collects notes here. When you're done, send them all at once: Notes-Clipper files the whole batch in one run.</p>
+    <div id="notes-status" class="status" hidden></div>
+    <div id="notes-empty" class="muted">No notes yet. Analyze a video and tap <b>★ Save</b> on a summary point, insight or question. Notes accumulate across sessions, grouped by video.</div>
+    <div id="notes-list"></div>
   </div>
 
   <script src="sidepanel.js"></script>
